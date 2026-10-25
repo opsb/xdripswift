@@ -36,4 +36,12 @@ enum ConstantsLibreLinkUp {
         "product": "llu.ios",
     ]
     
+    /// graph response status codes meaning the server no longer accepts the cached auth token,
+    /// for example after the same account logs in elsewhere
+    static let rejectedTokenStatusCodes: Set<Int> = [401, 403]
+    
+    /// consecutive failed graph requests after which the cached auth token is discarded even
+    /// without a rejection status, so an unexpected failure mode cannot stall the follower until the token expires
+    static let graphFailuresBeforeNewLogin = 3
+
 }

@@ -37,6 +37,9 @@ class LibreLinkUpFollowManager: NSObject {
     /// Allows wiring tests to reconcile real manager state without starting follower networking.
     private let startsInitialDownload: Bool
     
+    /// Network session for all LibreLinkUp requests, injectable so tests can stub the server.
+    private let session: URLSession
+    
     /// closure to call when downloadtimer needs to be invalidated, eg when changing from master to follower
     private var invalidateDownLoadTimerClosure: (() -> Void)?
     
@@ -58,6 +61,9 @@ class LibreLinkUpFollowManager: NSObject {
     
     /// Patient ID used to get graph data
     private var libreLinkUpPatientId: String?
+    
+    /// graph requests that have failed in a row with the current auth token
+    private var consecutiveGraphFailures = 0
     
     /// dateFormatter to correctly decode the received timestamps into UTC
     private lazy var dateFormatter: DateFormatter = {
@@ -82,7 +88,8 @@ class LibreLinkUpFollowManager: NSObject {
         coreDataManager: CoreDataManager,
         followerDelegate: FollowerDelegate,
         backgroundKeepAliveManager: FollowerBackgroundKeepAliveManaging,
-        startsInitialDownload: Bool = true
+        startsInitialDownload: Bool = true,
+        session: URLSession = .shared
     ) {
         // initialize non optional private properties
         self.coreDataManager = coreDataManager
@@ -90,6 +97,7 @@ class LibreLinkUpFollowManager: NSObject {
         self.followerDelegate = followerDelegate
         self.backgroundKeepAliveManager = backgroundKeepAliveManager
         self.startsInitialDownload = startsInitialDownload
+        self.session = session
         
         // initialize the LibreLinkUpRegion
         self.libreLinkUpRegion = .notConfigured
@@ -150,10 +158,7 @@ class LibreLinkUpFollowManager: NSObject {
         invalidateDownLoadTimerClosure?()
         invalidateDownLoadTimerClosure = nil
         backgroundKeepAliveManager.stop(for: .libreLinkUp)
-        libreLinkUpToken = nil
-        libreLinkUpExpires = nil
-        libreLinkUpId = nil
-        libreLinkUpPatientId = nil
+        resetAuthenticationState()
         updateSessionState(.loggedOut)
     }
 
@@ -559,7 +564,7 @@ class LibreLinkUpFollowManager: NSObject {
         // dynamically set the version number from userdefaults. This will allow the user to update the version number manually without waiting for an app update in case it is changed
         request.setValue(UserDefaults.standard.libreLinkUpVersion, forHTTPHeaderField: "version")
         
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await self.session.data(for: request)
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
         
         trace("    in requestLogin, server response status code: %{public}@", log: self.log, category: ConstantsLog.categoryLibreLinkUpFollowManager, type: .info, statusCode.description)
@@ -604,7 +609,7 @@ class LibreLinkUpFollowManager: NSObject {
         // dynamically set the version number from userdefaults. This will allow the user to update the version number manually without waiting for an app update in case it is changed
         request.setValue(UserDefaults.standard.libreLinkUpVersion, forHTTPHeaderField: "version")
         
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await self.session.data(for: request)
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
         
         trace("    in requestConnections, server response status code: %{public}@", log: self.log, category: ConstantsLog.categoryLibreLinkUpFollowManager, type: .info, statusCode.description)
@@ -650,7 +655,7 @@ class LibreLinkUpFollowManager: NSObject {
         // dynamically set the version number from userdefaults. This will allow the user to update the version number manually without waiting for an app update in case it is changed
         request.setValue(UserDefaults.standard.libreLinkUpVersion, forHTTPHeaderField: "version")
         
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await self.session.data(for: request)
         let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
         
         trace("    in requestGraph, server response status code: %{public}@", log: self.log, category: ConstantsLog.categoryLibreLinkUpFollowManager, type: .info, statusCode.description)
@@ -658,13 +663,29 @@ class LibreLinkUpFollowManager: NSObject {
         if statusCode == 200 {
             // store the current timestamp as a successful server connection with valid login
             UserDefaults.standard.timeStampOfLastFollowerConnection = Date()
+            self.consecutiveGraphFailures = 0
             
             return try self.decode(Response<RequestGraphResponse>.self, data: data)
         }
         
         trace("    in requestGraph, unable to process response", log: self.log, category: ConstantsLog.categoryLibreLinkUpFollowManager, type: .info)
         
+        self.recordGraphFailure(statusCode: statusCode)
+        
         throw LibreLinkUpFollowError.decodingError
+    }
+    
+    /// The cached token is otherwise reused until its expiry date, which can be months away. Once the
+    /// server rejects it, or graph requests keep failing, discard it so the next download logs in again.
+    private func recordGraphFailure(statusCode: Int) {
+        self.consecutiveGraphFailures += 1
+        
+        guard ConstantsLibreLinkUp.rejectedTokenStatusCodes.contains(statusCode)
+                || self.consecutiveGraphFailures >= ConstantsLibreLinkUp.graphFailuresBeforeNewLogin else { return }
+        
+        trace("    in requestGraph, discarding auth token after %{public}@ failed graph request(s), last status code %{public}@. The next download will log in again", log: self.log, category: ConstantsLog.categoryLibreLinkUpFollowManager, type: .info, self.consecutiveGraphFailures.description, statusCode.description)
+        
+        self.resetAuthenticationState()
     }
     
     /// generic decoding function for all JSON struct types
@@ -701,6 +722,7 @@ class LibreLinkUpFollowManager: NSObject {
         self.libreLinkUpExpires = nil
         self.libreLinkUpId = nil
         self.libreLinkUpPatientId = nil
+        self.consecutiveGraphFailures = 0
     }
     
     /// schedule new download with timer, when timer expires download() will be called
