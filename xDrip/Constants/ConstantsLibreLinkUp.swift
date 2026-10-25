@@ -40,7 +40,7 @@ enum ConstantsLibreLinkUp {
     /// for example after the same account logs in elsewhere
     static let rejectedTokenStatusCodes: Set<Int> = [401, 403]
     
-    /// consecutive failed graph requests after which the cached auth token is discarded even
+    /// consecutive failed graph requests, including 200 responses without readings, after which the cached auth token is discarded even
     /// without a rejection status, so an unexpected failure mode cannot stall the follower until the token expires
     static let graphFailuresBeforeNewLogin = 3
 

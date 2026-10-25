@@ -309,7 +309,9 @@ class LibreLinkUpFollowManager: NSObject {
                     // this can happen if somebody tries to read from a new account before they've even started uploading any sensor values to it
                     if glucoseMeasurementsArray.count > 0, glucoseMeasurementsArray[0] != nil {
                         trace("    in download, %{public}@ BG values downloaded", log: self.log, category: ConstantsLog.categoryLibreLinkUpFollowManager, type: .info, troubleshooting: .standard(.follower(source: TroubleshootingLogSource(UserDefaults.standard.followerDataSourceType), activity: .downloadSucceeded(readingCount: glucoseMeasurementsArray.count))), glucoseMeasurementsArray.count.description)
-                        
+
+                        self.consecutiveGraphFailures = 0
+
                         // create an empty array of FollowerBgReading(s)
                         var followGlucoseDataArray = [FollowerBgReading]()
                         
@@ -327,6 +329,8 @@ class LibreLinkUpFollowManager: NSObject {
                         }
                     } else {
                         trace("    in download, no glucose values were downloaded. Nothing to process and send to the delegate.", log: self.log, category: ConstantsLog.categoryLibreLinkUpFollowManager, type: .info, troubleshooting: .standard(.follower(source: TroubleshootingLogSource(UserDefaults.standard.followerDataSourceType), activity: .noReadings)), glucoseMeasurementsArray.count.description)
+
+                        self.recordGraphFailure(statusCode: 200)
                     }
                 }
             } catch {
@@ -663,8 +667,7 @@ class LibreLinkUpFollowManager: NSObject {
         if statusCode == 200 {
             // store the current timestamp as a successful server connection with valid login
             UserDefaults.standard.timeStampOfLastFollowerConnection = Date()
-            self.consecutiveGraphFailures = 0
-            
+
             return try self.decode(Response<RequestGraphResponse>.self, data: data)
         }
         
@@ -677,6 +680,9 @@ class LibreLinkUpFollowManager: NSObject {
     
     /// The cached token is otherwise reused until its expiry date, which can be months away. Once the
     /// server rejects it, or graph requests keep failing, discard it so the next download logs in again.
+    /// An empty 200 response also counts as a failure: when LibreView moves an account to a regional
+    /// server, the old server keeps answering 200 without readings, and only a new login returns the
+    /// redirect to the new region.
     private func recordGraphFailure(statusCode: Int) {
         self.consecutiveGraphFailures += 1
         

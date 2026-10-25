@@ -8,9 +8,18 @@
 import XCTest
 @testable import xdrip
 
+/// How the stub server answers one graph request.
+private enum GraphReply {
+    case readings
+    /// 200 OK with neither a sensor nor a glucose value, as the global server answers once the
+    /// account has moved to a regional server
+    case empty
+    case status(Int)
+}
+
 /// Serves canned LibreLinkUp responses by endpoint and records every request path.
 private final class LibreLinkUpStubURLProtocol: URLProtocol {
-    static var graphStatusCodes: [Int] = []
+    static var graphReplies: [GraphReply] = []
     private static let lock = NSLock()
     private static var recordedPaths: [String] = []
 
@@ -19,10 +28,10 @@ private final class LibreLinkUpStubURLProtocol: URLProtocol {
         return recordedPaths
     }
 
-    static func reset(graphStatusCodes codes: [Int]) {
+    static func reset(graphReplies replies: [GraphReply]) {
         lock.lock(); defer { lock.unlock() }
         recordedPaths = []
-        graphStatusCodes = codes
+        graphReplies = replies
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -47,8 +56,11 @@ private final class LibreLinkUpStubURLProtocol: URLProtocol {
         case "/llu/connections":
             return (200, #"{"status":0,"data":[{"patientId":"patient-1"}]}"#)
         default:
-            let statusCode = graphStatusCodes.isEmpty ? 200 : graphStatusCodes.removeFirst()
-            return statusCode == 200 ? (200, graphBody) : (statusCode, #"{"message":"Unauthorized"}"#)
+            switch graphReplies.isEmpty ? .readings : graphReplies.removeFirst() {
+            case .readings: return (200, graphBody)
+            case .empty: return (200, #"{"status":0,"data":{"activeSensors":[],"graphData":[]}}"#)
+            case .status(let statusCode): return (statusCode, #"{"message":"Unauthorized"}"#)
+            }
         }
     }
 
@@ -95,7 +107,7 @@ final class LibreLinkUpFollowManagerTests: XCTestCase {
     }
 
     func testRevokedTokenIsDiscardedSoTheNextDownloadLogsInAgainAndRecovers() async {
-        LibreLinkUpStubURLProtocol.reset(graphStatusCodes: [401, 200])
+        LibreLinkUpStubURLProtocol.reset(graphReplies: [.status(401), .readings])
 
         await downloadUntil(requestCount: 3)
         XCTAssertEqual(LibreLinkUpStubURLProtocol.paths.last, Self.graphPath)
@@ -107,7 +119,7 @@ final class LibreLinkUpFollowManagerTests: XCTestCase {
     }
 
     func testASingleTransientGraphFailureKeepsTheExistingToken() async {
-        LibreLinkUpStubURLProtocol.reset(graphStatusCodes: [500, 200])
+        LibreLinkUpStubURLProtocol.reset(graphReplies: [.status(500), .readings])
 
         await downloadUntil(requestCount: 3)
         await downloadUntil(requestCount: 4)
@@ -116,7 +128,7 @@ final class LibreLinkUpFollowManagerTests: XCTestCase {
     }
 
     func testRepeatedGraphFailuresDiscardTheTokenEvenWithoutAnAuthorizationStatus() async {
-        LibreLinkUpStubURLProtocol.reset(graphStatusCodes: [500, 500, 500, 200])
+        LibreLinkUpStubURLProtocol.reset(graphReplies: [.status(500), .status(500), .status(500), .readings])
 
         await downloadUntil(requestCount: 3)
         await downloadUntil(requestCount: 4)
@@ -125,6 +137,31 @@ final class LibreLinkUpFollowManagerTests: XCTestCase {
 
         XCTAssertEqual(LibreLinkUpStubURLProtocol.paths.filter { $0 == Self.loginPath }.count, 2)
         XCTAssertEqual(LibreLinkUpStubURLProtocol.paths.last, Self.graphPath)
+    }
+
+    func testRepeatedEmptyResponsesLogInAgainSoARegionRedirectIsPickedUp() async {
+        LibreLinkUpStubURLProtocol.reset(graphReplies: [.empty, .empty, .empty, .readings])
+
+        await downloadUntil(requestCount: 3)
+        await downloadUntil(requestCount: 4)
+        await downloadUntil(requestCount: 5)
+        await downloadUntil(requestCount: 8)
+
+        XCTAssertEqual(Array(LibreLinkUpStubURLProtocol.paths.suffix(3)), [Self.loginPath, "/llu/connections", Self.graphPath])
+        await waitUntil { self.delegate.receivedReadingCount > 0 }
+        XCTAssertEqual(delegate.receivedReadingCount, 1)
+    }
+
+    func testReadingsBetweenEmptyResponsesKeepTheExistingToken() async {
+        LibreLinkUpStubURLProtocol.reset(graphReplies: [.empty, .empty, .readings, .empty, .empty])
+
+        await downloadUntil(requestCount: 3)
+        await downloadUntil(requestCount: 4)
+        await downloadUntil(requestCount: 5)
+        await downloadUntil(requestCount: 6)
+        await downloadUntil(requestCount: 7)
+
+        XCTAssertEqual(LibreLinkUpStubURLProtocol.paths.filter { $0 == Self.loginPath }.count, 1)
     }
 
     // MARK: - helpers
